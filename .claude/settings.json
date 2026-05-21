@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git clone *)",
+      "Bash(ls \"c:\\\\Cprojects\\\\S-P_500_stock_Prediction_ML_clone\")",
+      "Read(//c/Cprojects/S-P_500_stock_Prediction_ML_clone/**)"
+    ],
+    "additionalDirectories": [
+      "C:\\Cprojects\\S-P_500_stock_Prediction_ML_clone"
+    ]
+  }
+}

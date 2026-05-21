@@ -1,7 +1,8 @@
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split, cross_val_score
-from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, LabelEncoder
+from pathlib import Path
+from sklearn.model_selection import TimeSeriesSplit, cross_val_score
+from sklearn.preprocessing import MinMaxScaler, OneHotEncoder
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
@@ -9,143 +10,166 @@ from sklearn.svm import SVC
 from xgboost import XGBClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.compose import ColumnTransformer
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
+from sklearn.metrics import classification_report, confusion_matrix
+import joblib
+import matplotlib.pyplot as plt
 import warnings
 warnings.filterwarnings('ignore')
 
-# Set random seed for reproducibility
+from utils import load_and_prepare_data, NUMERIC_FEATURES, CATEGORICAL_FEATURES, TARGET
+
 np.random.seed(42)
 
+OUTPUTS_DIR = Path(__file__).parent / 'outputs'
+OUTPUTS_DIR.mkdir(exist_ok=True)
+
 # ======================
-# 1. Data Loading and Preprocessing
+# 1. Data Loading
 # ======================
 
-# Load dataset
-file_path = r'C:\Users\TaHa\Desktop\all_stocks_5yr.csv'
-df = pd.read_csv(file_path)
+df = load_and_prepare_data()
 
-# Convert Date to datetime and create target
-df['Date'] = pd.to_datetime(df['Date'])
-df['Movement'] = np.where(df['Close'] > df['Open'], 'Up', 'Down')
-
-# Handle missing values
-df['Open'] = df['Open'].fillna(df['Open'].median())
-df['High'] = df['High'].fillna(df['High'].median())
-df['Low'] = df['Low'].fillna(df['Low'].median())
-
-# Feature engineering
-df['Price_Change'] = df['Close'] - df['Open']
-df['Daily_Return'] = (df['Close'] - df['Open']) / df['Open']
-
-# Encode target
-le = LabelEncoder()
-df['Movement_Encoded'] = le.fit_transform(df['Movement'])
-
-# Separate features and target
-X = df[['Open', 'High', 'Low', 'Close', 'Volume', 'Price_Change', 'Daily_Return', 'Name']]
-y = df['Movement_Encoded']
+print(f"Dataset: {len(df):,} samples | {df['Name'].nunique()} stocks")
+print(f"Class balance — Up: {df[TARGET].mean():.1%}  Down: {1 - df[TARGET].mean():.1%}")
 
 # ======================
 # 2. Preprocessing Pipeline
 # ======================
 
-numeric_features = ['Open', 'High', 'Low', 'Close', 'Volume', 'Price_Change', 'Daily_Return']
-categorical_features = ['Name']
-
-numeric_transformer = make_pipeline(
-    SimpleImputer(strategy='median'),
-    MinMaxScaler()
-)
-
-categorical_transformer = make_pipeline(
-    SimpleImputer(strategy='most_frequent'),
-    OneHotEncoder(handle_unknown='ignore', sparse_output=False)
-)
-
-preprocessor = ColumnTransformer(
-    transformers=[
-        ('num', numeric_transformer, numeric_features),
-        ('cat', categorical_transformer, categorical_features)
-    ])
+preprocessor = ColumnTransformer([
+    ('num', make_pipeline(SimpleImputer(strategy='median'), MinMaxScaler()), NUMERIC_FEATURES),
+    ('cat', make_pipeline(SimpleImputer(strategy='most_frequent'),
+                          OneHotEncoder(handle_unknown='ignore', sparse_output=False)),
+     CATEGORICAL_FEATURES),
+])
 
 # ======================
-# 3. Model Definition
+# 3. Model Definitions
 # ======================
 
 models = {
     'Logistic Regression': make_pipeline(
         preprocessor,
-        LogisticRegression(max_iter=1000)
+        LogisticRegression(max_iter=1000, C=0.1)
     ),
     'Random Forest': make_pipeline(
         preprocessor,
-        RandomForestClassifier(random_state=42)
+        RandomForestClassifier(n_estimators=200, max_depth=10, random_state=42)
     ),
     'XGBoost': make_pipeline(
         preprocessor,
-        XGBClassifier(random_state=42, eval_metric='logloss')
+        XGBClassifier(n_estimators=200, max_depth=5, learning_rate=0.05,
+                      random_state=42, eval_metric='logloss')
     ),
     'SVM': make_pipeline(
         preprocessor,
-        SVC(random_state=42, kernel='linear', max_iter=500)
-    )
+        SVC(kernel='linear', max_iter=1000, probability=True, random_state=42)
+    ),
 }
 
 # ======================
-# 4. Train-Test Split
+# 4. Time-Based Train / Test Split
 # ======================
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y,
-    test_size=0.2,
-    stratify=y,
-    random_state=42
-)
+# Sort globally by date so the test set is always the most recent 20% of data.
+# This prevents training on future information — critical for time-series tasks.
+df_sorted = df.sort_values('Date')
+split = int(len(df_sorted) * 0.8)
+train_df, test_df = df_sorted.iloc[:split], df_sorted.iloc[split:]
 
-print(f"Train set size: {X_train.shape[0]}")
-print(f"Test set size: {X_test.shape[0]}")
+X_train = train_df[NUMERIC_FEATURES + CATEGORICAL_FEATURES]
+y_train = train_df[TARGET]
+X_test  = test_df[NUMERIC_FEATURES + CATEGORICAL_FEATURES]
+y_test  = test_df[TARGET]
+
+print(f"\nTrain: {len(X_train):,}  |  Test: {len(X_test):,}  (time-based split)")
 
 # ======================
-# 5. Model Training and Evaluation
+# 5. Cross-Validation (TimeSeriesSplit)
 # ======================
 
+cv = TimeSeriesSplit(n_splits=3)
 results = {}
+
 for name, model in models.items():
+    print(f"\nTraining {name}...")
     try:
-        print(f"\nTraining {name}...")
-        cv_scores = cross_val_score(model, X_train, y_train, cv=3, scoring='f1')
-        results[name] = {
-            'Mean F1': np.mean(cv_scores),
-            'Std F1': np.std(cv_scores)
-        }
-        print(f"{name} completed successfully. F1: {results[name]['Mean F1']:.3f}")
+        scores = cross_val_score(model, X_train, y_train, cv=cv, scoring='f1')
+        results[name] = {'Mean F1': scores.mean(), 'Std F1': scores.std()}
+        print(f"  CV F1: {scores.mean():.3f} ± {scores.std():.3f}")
     except Exception as e:
-        print(f"Error in {name}: {str(e)}")
-        results[name] = {
-            'Mean F1': np.nan,
-            'Std F1': np.nan
-        }
+        print(f"  Error: {e}")
+        results[name] = {'Mean F1': np.nan, 'Std F1': np.nan}
+
+# Model comparison chart
+valid = {n: v for n, v in results.items() if not np.isnan(v['Mean F1'])}
+fig, ax = plt.subplots(figsize=(8, 4))
+ax.barh(list(valid.keys()), [v['Mean F1'] for v in valid.values()],
+        xerr=[v['Std F1'] for v in valid.values()],
+        color='steelblue', alpha=0.8, capsize=5, edgecolor='white')
+ax.set_xlabel('F1 Score (TimeSeriesSplit CV)')
+ax.set_title('Model Comparison — Cross-Validation F1')
+ax.set_xlim(0, 1)
+plt.tight_layout()
+plt.savefig(OUTPUTS_DIR / 'model_comparison.png', dpi=150)
+plt.close()
+print(f"\nSaved: outputs/model_comparison.png")
 
 # ======================
-# 6. Final Evaluation
+# 6. Final Evaluation on Test Set
 # ======================
 
-# Train best model on full training set
-best_model_name = max(results, key=lambda x: results[x]['Mean F1'] if not np.isnan(results[x]['Mean F1']) else -1)
-print(f"\nBest model: {best_model_name}")
+best_name = max(results, key=lambda n: results[n]['Mean F1'] if not np.isnan(results[n]['Mean F1']) else -1)
+print(f"\nBest model: {best_name}")
 
-best_model = models[best_model_name]
+best_model = models[best_name]
 best_model.fit(X_train, y_train)
-
-# Evaluate on test set
 y_pred = best_model.predict(X_test)
 
 print("\nTest Set Performance:")
-print(f"Accuracy: {accuracy_score(y_test, y_pred):.3f}")
-print(f"Precision: {precision_score(y_test, y_pred):.3f}")
-print(f"Recall: {recall_score(y_test, y_pred):.3f}")
-print(f"F1 Score: {f1_score(y_test, y_pred):.3f}")
+print(classification_report(y_test, y_pred, target_names=['Down', 'Up']))
 
-print("\nConfusion Matrix:")
-print(confusion_matrix(y_test, y_pred))
-print("\n(0 = Down, 1 = Up)")
+# Confusion matrix heatmap
+cm = confusion_matrix(y_test, y_pred)
+fig, ax = plt.subplots(figsize=(5, 4))
+ax.imshow(cm, cmap='Blues')
+ax.set_xticks([0, 1]); ax.set_yticks([0, 1])
+ax.set_xticklabels(['Down', 'Up']); ax.set_yticklabels(['Down', 'Up'])
+ax.set_xlabel('Predicted'); ax.set_ylabel('Actual')
+ax.set_title(f'Confusion Matrix — {best_name}')
+for i in range(2):
+    for j in range(2):
+        ax.text(j, i, f'{cm[i, j]:,}', ha='center', va='center', fontsize=13,
+                color='white' if cm[i, j] > cm.max() / 2 else 'black')
+plt.tight_layout()
+plt.savefig(OUTPUTS_DIR / 'confusion_matrix.png', dpi=150)
+plt.close()
+print("Saved: outputs/confusion_matrix.png")
+
+# Feature importances (tree-based models only)
+if best_name in ('Random Forest', 'XGBoost'):
+    clf = best_model[-1]
+    cat_enc = (best_model[:-1]
+               .named_steps['columntransformer']
+               .named_transformers_['cat']
+               .named_steps['onehotencoder'])
+    all_names = NUMERIC_FEATURES + cat_enc.get_feature_names_out(CATEGORICAL_FEATURES).tolist()
+
+    top_idx = np.argsort(clf.feature_importances_)[-15:]
+    fig, ax = plt.subplots(figsize=(8, 6))
+    ax.barh([all_names[i] for i in top_idx], clf.feature_importances_[top_idx],
+            color='steelblue', alpha=0.8, edgecolor='white')
+    ax.set_xlabel('Feature Importance')
+    ax.set_title(f'Top 15 Feature Importances — {best_name}')
+    plt.tight_layout()
+    plt.savefig(OUTPUTS_DIR / 'feature_importance.png', dpi=150)
+    plt.close()
+    print("Saved: outputs/feature_importance.png")
+
+# ======================
+# 7. Save Best Model
+# ======================
+
+model_path = OUTPUTS_DIR / 'best_model.joblib'
+joblib.dump(best_model, model_path)
+print(f"\nModel saved to {model_path}")

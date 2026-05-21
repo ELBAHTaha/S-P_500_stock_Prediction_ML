@@ -1,0 +1,23 @@
+# Dataset (download separately — see README)
+data/*.csv
+
+# Trained model binary (large file)
+outputs/*.joblib
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.env
+venv/
+.venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/

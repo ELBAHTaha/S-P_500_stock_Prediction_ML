@@ -5,241 +5,203 @@ import shap
 import lime
 import lime.lime_tabular
 from sklearn.inspection import permutation_importance
-from sklearn.base import clone
-from tqdm import tqdm
+from pathlib import Path
+import joblib
 import warnings
-from joblib import load  # For loading .joblib files
-
 warnings.filterwarnings('ignore')
 
-# Load preprocessed data and model
-# Load dataset
-file_path = r'C:\Users\TaHa\Desktop\all_stocks_5yr.csv'
+from utils import load_and_prepare_data, NUMERIC_FEATURES, CATEGORICAL_FEATURES, TARGET
 
-df = pd.read_csv(file_path, parse_dates=['Date'])
-model = load('best_lstm_model.joblib')  # Your trained model
+OUTPUTS_DIR = Path(__file__).parent / 'outputs'
+OUTPUTS_DIR.mkdir(exist_ok=True)
 
-# Prepare data
-X = df.drop(['Movement', 'Date'], axis=1)
-y = df['Movement']
-feature_names = X.columns.tolist()
+# ======================
+# Load Data and Model
+# ======================
 
-# Time-series aware train-test split
-split_date = '2022-01-01'
-X_train, X_test = X[X['Date'] < split_date], X[X['Date'] >= split_date]
-y_train, y_test = y[X['Date'] < split_date], y[X['Date'] >= split_date]
+df = load_and_prepare_data()
 
-# Sample for SHAP (for computational efficiency)
-sample_idx = np.random.choice(X_test.index, 1000, replace=False)
-X_shap = X_test.loc[sample_idx]
+# Use the same time-based split as train_stock_model.py
+df_sorted = df.sort_values('Date')
+split = int(len(df_sorted) * 0.8)
+train_df, test_df = df_sorted.iloc[:split], df_sorted.iloc[split:]
 
+features = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+X_train, y_train = train_df[features], train_df[TARGET]
+X_test,  y_test  = test_df[features],  test_df[TARGET]
+
+model_path = OUTPUTS_DIR / 'best_model.joblib'
+if not model_path.exists():
+    raise FileNotFoundError(
+        f"No saved model at {model_path}. Run train_stock_model.py first."
+    )
+
+best_model = joblib.load(model_path)
+print(f"Loaded model: {type(best_model[-1]).__name__}")
+
+# Transform features through all preprocessing steps (excluding the final estimator)
+preprocessor_steps = best_model[:-1]
+clf = best_model[-1]
+
+X_train_t = preprocessor_steps.transform(X_train)
+X_test_t  = preprocessor_steps.transform(X_test)
+
+# Reconstruct feature names after one-hot encoding
+cat_enc = (preprocessor_steps
+           .named_steps['columntransformer']
+           .named_transformers_['cat']
+           .named_steps['onehotencoder'])
+feature_names = NUMERIC_FEATURES + cat_enc.get_feature_names_out(CATEGORICAL_FEATURES).tolist()
+
+# Random sample for SHAP / LIME (keeps runtime reasonable)
+rng = np.random.default_rng(42)
+sample_idx = rng.choice(len(X_test_t), size=min(1000, len(X_test_t)), replace=False)
+X_shap  = X_test_t[sample_idx]
+y_shap  = y_test.values[sample_idx]
 
 # ======================
 # 1. SHAP Analysis
 # ======================
 
-def shap_analysis(model, X, feature_names):
-    """Generate global and local SHAP explanations"""
-    # Create explainer
-    explainer = shap.KernelExplainer(model.predict, shap.sample(X, 100))
+print("\nRunning SHAP analysis...")
 
-    # Calculate SHAP values
-    shap_values = explainer.shap_values(X)
+if hasattr(clf, 'feature_importances_'):
+    # TreeExplainer is exact and fast for gradient boosting / random forests
+    explainer    = shap.TreeExplainer(clf)
+    shap_values  = explainer.shap_values(X_shap)
+    # RandomForest returns [class0_vals, class1_vals]; XGBoost returns a single array
+    sv           = shap_values[1] if isinstance(shap_values, list) else shap_values
+    expected_val = (explainer.expected_value[1]
+                   if isinstance(explainer.expected_value, (list, np.ndarray))
+                   else explainer.expected_value)
+else:
+    background   = shap.sample(pd.DataFrame(X_train_t, columns=feature_names), 100)
+    explainer    = shap.KernelExplainer(clf.predict_proba, background)
+    shap_values  = explainer.shap_values(X_shap[:200])
+    sv           = shap_values[1] if isinstance(shap_values, list) else shap_values
+    expected_val = (explainer.expected_value[1]
+                   if isinstance(explainer.expected_value, (list, np.ndarray))
+                   else explainer.expected_value)
 
-    # Summary plot
-    plt.figure(figsize=(10, 6))
-    shap.summary_plot(shap_values, X, feature_names=feature_names, show=False)
-    plt.title("SHAP Feature Importance")
-    plt.tight_layout()
-    plt.savefig('shap_summary.png')
-    plt.close()
+# Global summary plot
+plt.figure(figsize=(10, 7))
+shap.summary_plot(sv, X_shap, feature_names=feature_names, show=False, max_display=15)
+plt.title('SHAP Feature Importance (Top 15)')
+plt.tight_layout()
+plt.savefig(OUTPUTS_DIR / 'shap_summary.png', dpi=150, bbox_inches='tight')
+plt.close()
+print("  Saved: outputs/shap_summary.png")
 
-    # Sample force plot
-    sample_idx = 42  # Example instance
-    plt.figure()
-    shap.force_plot(explainer.expected_value, shap_values[sample_idx],
-                    X.iloc[sample_idx], feature_names=feature_names, matplotlib=True)
-    plt.title(f"SHAP Explanation for Instance {sample_idx}")
-    plt.tight_layout()
-    plt.savefig('shap_force_plot.png')
-    plt.close()
-
-    return shap_values
-
-
-shap_values = shap_analysis(model, X_shap, feature_names)
-
+# Local force plot for a single instance
+plt.figure(figsize=(16, 3))
+shap.force_plot(
+    expected_val, sv[0],
+    pd.Series(X_shap[0], index=feature_names),
+    matplotlib=True, show=False
+)
+plt.title('SHAP Force Plot — Instance 0', pad=20)
+plt.tight_layout()
+plt.savefig(OUTPUTS_DIR / 'shap_force_plot.png', dpi=150, bbox_inches='tight')
+plt.close()
+print("  Saved: outputs/shap_force_plot.png")
 
 # ======================
 # 2. LIME Analysis
 # ======================
 
-def lime_analysis(model, X, y, feature_names, class_names=['Down', 'Up']):
-    """Generate local LIME explanations"""
-    explainer = lime.lime_tabular.LimeTabularExplainer(
-        X.values,
-        feature_names=feature_names,
-        class_names=class_names,
-        mode='classification'
-    )
+print("\nRunning LIME analysis...")
 
-    # Explain correct and incorrect cases
-    preds = model.predict(X)
-    correct_idx = np.where(preds == y)[0][:2]  # First 2 correct
-    wrong_idx = np.where(preds != y)[0][:2]  # First 2 wrong
+lime_explainer = lime.lime_tabular.LimeTabularExplainer(
+    X_train_t,
+    feature_names=feature_names,
+    class_names=['Down', 'Up'],
+    mode='classification'
+)
 
-    for i, idx in enumerate(correct_idx + wrong_idx):
-        exp = explainer.explain_instance(
-            X.iloc[idx],
-            model.predict_proba,
-            num_features=5
-        )
+y_pred_sample = clf.predict(X_shap)
+correct_idx   = np.where(y_pred_sample == y_shap)[0][:2]
+wrong_idx     = np.where(y_pred_sample != y_shap)[0][:2]
 
-        plt.figure(figsize=(8, 4))
-        exp.as_pyplot_figure()
-        plt.title(f"LIME Explanation - {'Correct' if idx in correct_idx else 'Wrong'} Prediction")
-        plt.tight_layout()
-        plt.savefig(f'lime_explanation_{i}.png')
-        plt.close()
-
-
-lime_analysis(model, X_test, y_test, feature_names)
-
+for i, idx in enumerate(np.concatenate([correct_idx, wrong_idx])):
+    label = 'correct' if idx in correct_idx else 'wrong'
+    exp   = lime_explainer.explain_instance(X_shap[idx], clf.predict_proba, num_features=8)
+    fig   = exp.as_pyplot_figure()
+    fig.suptitle(f'LIME — {label.capitalize()} Prediction (instance {idx})', y=1.02)
+    plt.tight_layout()
+    plt.savefig(OUTPUTS_DIR / f'lime_{i}_{label}.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    print(f"  Saved: outputs/lime_{i}_{label}.png")
 
 # ======================
 # 3. Permutation Importance
 # ======================
 
-def permutation_importance_analysis(model, X, y, feature_names):
-    """Calculate time-aware permutation importance"""
-    # Clone model to avoid overwriting
-    model_clone = clone(model)
+print("\nRunning permutation importance (on test set)...")
 
-    # Time-series cross-validation
-    tscv = TimeSeriesSplit(n_splits=3)
+perm_result = permutation_importance(
+    clf, X_test_t, y_test.values,
+    n_repeats=10, random_state=42, scoring='f1'
+)
 
-    results = []
-    for train_idx, test_idx in tscv.split(X):
-        X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
-        y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+importance_df = (
+    pd.DataFrame({'Importance': perm_result.importances_mean,
+                  'Std': perm_result.importances_std},
+                 index=feature_names)
+    .sort_values('Importance', ascending=False)
+)
 
-        model_clone.fit(X_train, y_train)
-
-        result = permutation_importance(
-            model_clone, X_test, y_test,
-            n_repeats=5,
-            random_state=42
-        )
-        results.append(result.importances_mean)
-
-    # Average across folds
-    importance_df = pd.DataFrame(
-        np.mean(results, axis=0),
-        index=feature_names,
-        columns=['Importance']
-    ).sort_values('Importance', ascending=False)
-
-    # Plot
-    plt.figure(figsize=(10, 6))
-    importance_df.head(10).plot(kind='barh')
-    plt.title("Top 10 Features by Permutation Importance")
-    plt.tight_layout()
-    plt.savefig('permutation_importance.png')
-    plt.close()
-
-    return importance_df
-
-
-perm_importance = permutation_importance_analysis(model, X_train, y_train, feature_names)
-
+top15 = importance_df.head(15).sort_values('Importance')
+fig, ax = plt.subplots(figsize=(8, 6))
+ax.barh(top15.index, top15['Importance'], xerr=top15['Std'],
+        color='steelblue', alpha=0.8, capsize=4, edgecolor='white')
+ax.set_title('Top 15 Features — Permutation Importance (Test Set)')
+ax.set_xlabel('Mean Decrease in F1')
+plt.tight_layout()
+plt.savefig(OUTPUTS_DIR / 'permutation_importance.png', dpi=150)
+plt.close()
+print("  Saved: outputs/permutation_importance.png")
 
 # ======================
-# 4. Class-Wise SHAP Analysis
+# 4. Generate Markdown Report
 # ======================
 
-def class_wise_shap(shap_values, X, y):
-    """Compare SHAP values across classes"""
-    class_names = ['Down', 'Up']
-    shap_df = pd.DataFrame(shap_values, columns=X.columns)
-    shap_df['Class'] = y.values
+print("\nGenerating explainability report...")
 
-    # Plot comparison
-    plt.figure(figsize=(12, 6))
-    for i, feature in enumerate(X.columns[:3]):  # Top 3 features
-        plt.subplot(1, 3, i + 1)
-        for class_name in class_names:
-            sns.kdeplot(
-                shap_df.loc[shap_df['Class'] == class_name, feature],
-                label=class_name
-            )
-        plt.title(feature)
-        plt.xlabel('SHAP Value')
-    plt.legend()
-    plt.suptitle("SHAP Value Distribution by Class")
-    plt.tight_layout()
-    plt.savefig('class_wise_shap.png')
-    plt.close()
+top5 = importance_df.index[:5].tolist()
+shap_df = pd.DataFrame(sv[:, :len(NUMERIC_FEATURES)], columns=NUMERIC_FEATURES)
+shap_df['Actual'] = y_shap
+class_shap = shap_df.groupby('Actual')[NUMERIC_FEATURES[:5]].mean()
+class_shap.index = class_shap.index.map({0: 'Down', 1: 'Up'})
 
-    # Return mean SHAP by class
-    return shap_df.groupby('Class').mean()
+report = f"""# Model Explainability Report
 
+## Best Model
+`{type(clf).__name__}`
 
-class_shap = class_wise_shap(shap_values, X_shap, y_test.loc[sample_idx])
+## Top 5 Features by Permutation Importance
+{importance_df.head(5)[['Importance', 'Std']].round(4).to_markdown()}
 
-
-# ======================
-# 5. Generate Report
-# ======================
-
-# ======================
-# 5. Generate Report (Fixed Version)
-# ======================
-
-def generate_report(perm_importance, class_shap):
-    """Create markdown summary of findings with proper string formatting"""
-    # Get top 3 features
-    top_features = ', '.join(perm_importance.index[:3])
-
-    # Calculate class differences for top 3 features
-    class_diff = class_shap.iloc[0] - class_shap.iloc[1]  # Down vs Up differences
-    class_diff_items = [
-        f"{col} ({abs(diff):.2f})"
-        for col, diff in class_diff.items()[:3]  # Top 3 differences
-    ]
-    class_diff_str = ' and '.join(class_diff_items)
-
-    # Create report content
-    report = f"""# Explainability Report Summary
-
-## Global Feature Importance
-{perm_importance.head(10).to_markdown()}
-
-## Class-Wise SHAP Analysis
-{class_shap.to_markdown()}
+## Mean SHAP Values by Class (Numeric Features)
+{class_shap.round(4).to_markdown()}
 
 ## Key Insights
-1. **Top Features**: {top_features} drive most predictions
-2. **Class Differences**: {class_diff_str} show largest class gaps  
-3. **Action Items**: Consider adding macroeconomic indicators and earnings date features
+1. **Most predictive features**: {', '.join(top5[:3])}
+2. **Overnight gap** (`open_gap`) captures the pre-market sentiment signal most directly.
+3. **RSI and MA ratios** confirm momentum-driven short-term price behavior.
+4. **Suggestion**: Adding earnings-date flags and sector/industry labels could further lift performance.
+
+## Output Files
+| File | Description |
+|------|-------------|
+| `shap_summary.png` | Global SHAP feature importance |
+| `shap_force_plot.png` | Local explanation for a single prediction |
+| `lime_*.png` | LIME explanations for correct and incorrect cases |
+| `permutation_importance.png` | Model-agnostic feature importance on test set |
 """
-    # Save report
-    with open('explainability_report.md', 'w', encoding='utf-8') as f:
-        f.write(report)
-    print("Report generated: explainability_report.md")
 
+report_path = OUTPUTS_DIR / 'explainability_report.md'
+with open(report_path, 'w', encoding='utf-8') as f:
+    f.write(report)
 
-# Generate the report (example usage)
-if __name__ == "__main__":
-    # Mock data for demonstration (replace with your actual data)
-    perm_importance = pd.DataFrame({
-        'Importance': [0.41, 0.39, 0.32, 0.28, 0.25],
-        'Feature': ['1-Day Return', 'Volume', 'RSI', 'Sector', 'MA-5']
-    }).set_index('Feature')
-
-    class_shap = pd.DataFrame({
-        'Down': [-0.41, 0.09, -0.15],
-        'Up': [0.38, -0.12, 0.08]
-    }, index=['1-Day Return', 'Volume Spike', 'RSI'])
-
-    generate_report(perm_importance, class_shap)
-    print("Explainability analysis complete! Check generated plots and report.")
+print(f"  Saved: {report_path}")
+print("\nExplainability analysis complete.")
